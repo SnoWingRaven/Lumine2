@@ -3,6 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import os
 import time
 
 from lumine2_client.step_log import StepLogger
@@ -12,7 +13,83 @@ from lumine2_client.cli import run_evaluation
 RETRY_BACKOFF_SECONDS = 0.25
 MAX_RETRY_BACKOFF_SECONDS = 2.0
 INVALID_ACTION_RESET_THRESHOLD = 5
-INPUT_HANDOFF_GRACE_SECONDS = 0.100
+
+
+def _handoff_grace_seconds():
+    """Seconds held inputs may bridge the gap until the next batch is ready.
+
+    The upstream default (0.1 s) assumes a step time close to the 200 ms action
+    window. On slower hardware inference takes longer than one window, so every
+    input is released between batches: movement becomes a series of taps and any
+    input that needs to stay down (charged attacks, sprinting) is cancelled.
+
+    Set LUMINE_HANDOFF_GRACE_MS to cover the measured step time, for example
+    LUMINE_HANDOFF_GRACE_MS=600 for ~400 ms inference.
+    """
+    raw = os.environ.get("LUMINE_HANDOFF_GRACE_MS", "").strip()
+    if not raw:
+        return 0.100
+    try:
+        return max(0.0, float(raw) / 1000.0)
+    except ValueError:
+        return 0.100
+
+
+INPUT_HANDOFF_GRACE_SECONDS = _handoff_grace_seconds()
+
+
+def _env_float(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+# A key held for less than this when the batch ends is treated as a tap and is
+# released at the boundary. Bridging taps would stretch them across the
+# inference gap, turning a click into a charged attack (Genshin fires the
+# charged version after roughly 250 ms of holding).
+TAP_HOLD_MS = _env_float("LUMINE_TAP_HOLD_MS", 250.0)
+
+# During the handoff gap the camera otherwise freezes until the next reply
+# arrives. 0 disables it; 0.5 continues at half the model's last velocity,
+# which smooths the turn without doubling the intended rotation.
+MOUSE_BRIDGE = _env_float("LUMINE_MOUSE_BRIDGE", 0.0)
+
+# Elastic timeline: spread each batch over the measured step interval instead of
+# a fixed 200 ms, so inputs stay continuous when inference is slower than the
+# action window. Set LUMINE_TIMELINE=legacy to restore the fixed-cadence path.
+ELASTIC_TIMELINE = os.environ.get("LUMINE_TIMELINE", "elastic").strip().lower() != "legacy"
+TIMELINE_STRETCH = _env_float("LUMINE_TIMELINE_STRETCH", 1.0)
+TIMELINE_MIN_MS = _env_float("LUMINE_TIMELINE_MIN_MS", 200.0)
+TIMELINE_MAX_MS = _env_float("LUMINE_TIMELINE_MAX_MS", 600.0)
+
+
+class _StepInterval:
+    """Smoothed wall-clock interval between consecutive action batches."""
+
+    def __init__(self):
+        self.ema_ms = None
+        self._last = None
+
+    def mark(self, when):
+        if self._last is not None:
+            delta_ms = (when - self._last) * 1000.0
+            if 50.0 <= delta_ms <= 2000.0:
+                self.ema_ms = delta_ms if self.ema_ms is None else 0.7 * self.ema_ms + 0.3 * delta_ms
+        self._last = when
+
+    def target_ms(self):
+        if self.ema_ms is None:
+            return None
+        stretched = self.ema_ms * TIMELINE_STRETCH
+        return max(TIMELINE_MIN_MS, min(TIMELINE_MAX_MS, stretched))
+
+
+_step_interval = _StepInterval()
 
 
 @dataclass
@@ -34,19 +111,49 @@ class RetryBackoff:
 
 def _execute_batch(game, action, timing, release_keys, next_response=None, *, continuity=None,
                    next_requested_at=0.0, predicted_latency=0.0):
+
     def successor_ready():
         game._check_realtime_input()
         # While the next batch is still being inferred, release_keys (movement,
         # from config.json) stop at the boundary. Other held inputs may bridge a
-        # short inference delay, without replaying mouse movement or actions.
+        # short inference delay, without replaying actions.
         if next_response is not None and not next_response.done():
-            game._release_keys(game.active_keys & release_keys)
-            if game.active_keys:
+            # A key the batch classified as a hold is exactly what must not be
+            # released here: releasing it would cut walking, sprinting and charged
+            # attacks short on slower hardware.
+            holds = getattr(game, "last_hold_keys", None) or set()
+            game._release_keys((game.active_keys & release_keys) - holds)
+            # A key pressed moments ago is a tap, not a deliberate hold: end it at
+            # the boundary instead of bridging it, which would stretch a click past
+            # the game's charged-attack threshold. Environments without the elastic
+            # timeline do not track press age, so the guard does not apply there.
+            held_ms = getattr(game, "held_ms", None)
+            if held_ms is not None:
+                taps = {key for key in game.active_keys
+                        if key not in holds and held_ms(key) < TAP_HOLD_MS}
+                if taps:
+                    game._release_keys(taps)
+            bridging_mouse = MOUSE_BRIDGE > 0 and bool(action) and bool(action[-1][0][0] or action[-1][0][1])
+            if game.active_keys or bridging_mouse:
                 started = time.perf_counter()
                 deadline = started + INPUT_HANDOFF_GRACE_SECONDS
+                tick = started
+                pending = [0.0, 0.0]
+                last_mouse = action[-1][0] if action else (0, 0, 0)
                 try:
                     while not next_response.done():
                         game._check_realtime_input()
+                        if MOUSE_BRIDGE > 0 and (last_mouse[0] or last_mouse[1]):
+                            now = time.perf_counter()
+                            if now >= tick:
+                                tick = now + game.action_duration
+                                pending[0] += last_mouse[0] * MOUSE_BRIDGE
+                                pending[1] += last_mouse[1] * MOUSE_BRIDGE
+                                dx, dy = int(pending[0]), int(pending[1])
+                                if dx or dy:
+                                    pending[0] -= dx
+                                    pending[1] -= dy
+                                    game.nudge_mouse(dx, dy)
                         remaining = deadline - time.perf_counter()
                         if remaining <= 0:
                             return False
@@ -95,8 +202,16 @@ def _execute_batch(game, action, timing, release_keys, next_response=None, *, co
 
     timing.update(action_started_at_unix=time.time(), action_started_monotonic=time.perf_counter(),
                   action_target_duration_ms=len(action) * game.action_duration * 1000)
+    # Reuse the timestamp just taken: _StepInterval only needs batch-to-batch deltas,
+    # and an extra clock read here would perturb callers that drive a fake clock.
+    _step_interval.mark(timing["action_started_monotonic"])
     try:
-        game.step(action, keep_inputs=handoff, on_slice=on_slice, on_batch_complete=batch_completed)
+        elastic = ELASTIC_TIMELINE and hasattr(game, "_execute_elastic")
+        target_ms = _step_interval.target_ms() if elastic else None
+        timing["action_target_ms"] = target_ms
+        step_kwargs = {} if target_ms is None else {"target_ms": target_ms}
+        game.step(action, keep_inputs=handoff, on_slice=on_slice, on_batch_complete=batch_completed,
+                  **step_kwargs)
     finally:
         timing.update(action_finished_at_unix=time.time(), action_finished_monotonic=time.perf_counter())
 
