@@ -49,10 +49,9 @@ def _env_float(name, default):
 
 
 # A key held for less than this when the batch ends is treated as a tap and is
-# released at the boundary. Bridging taps would stretch them across the
-# inference gap, turning a click into a charged attack (Genshin fires the
-# charged version after roughly 250 ms of holding).
-TAP_HOLD_MS = _env_float("LUMINE_TAP_HOLD_MS", 250.0)
+# released at the boundary. Disabled by default (0): releasing a key that just
+# went down also resets an in-progress charged attack.
+TAP_HOLD_MS = _env_float("LUMINE_TAP_HOLD_MS", 0.0)
 
 # During the handoff gap the camera otherwise freezes until the next reply
 # arrives. 0 disables it; 0.5 continues at half the model's last velocity,
@@ -60,9 +59,11 @@ TAP_HOLD_MS = _env_float("LUMINE_TAP_HOLD_MS", 250.0)
 MOUSE_BRIDGE = _env_float("LUMINE_MOUSE_BRIDGE", 0.0)
 
 # Elastic timeline: spread each batch over the measured step interval instead of
-# a fixed 200 ms, so inputs stay continuous when inference is slower than the
-# action window. Set LUMINE_TIMELINE=legacy to restore the fixed-cadence path.
-ELASTIC_TIMELINE = os.environ.get("LUMINE_TIMELINE", "elastic").strip().lower() != "legacy"
+# a fixed 200 ms. Off by default: stretching the slices also stretches every
+# key/button press, which changes what the action means in-game (a 200 ms normal
+# attack becomes a ~600 ms charged attack at a 3x interval).
+# Set LUMINE_TIMELINE=elastic to opt in for experiments.
+ELASTIC_TIMELINE = os.environ.get("LUMINE_TIMELINE", "legacy").strip().lower() == "elastic"
 TIMELINE_STRETCH = _env_float("LUMINE_TIMELINE_STRETCH", 1.0)
 TIMELINE_MIN_MS = _env_float("LUMINE_TIMELINE_MIN_MS", 200.0)
 TIMELINE_MAX_MS = _env_float("LUMINE_TIMELINE_MAX_MS", 600.0)

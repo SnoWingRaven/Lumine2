@@ -51,7 +51,15 @@ class PackageTests(unittest.TestCase):
         config.apply_config(args, cli.list_games())
         self.assertEqual(args.instruction, "override")
         self.assertEqual(args.process_name, "Test.exe")
-        self.assertTrue(args.handoff_release_keys)
+        # Per-game defaults still apply for anything the CLI did not set. Compare
+        # against config.json instead of assuming a non-empty handoff key list,
+        # since deployments may legitimately clear it.
+        game_config = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["games"]["genshin_impact_cn"]
+        merged = cli.parse_args(["--game", "genshin_impact_cn"])
+        config.apply_config(merged, cli.list_games())
+        self.assertEqual(merged.instruction, game_config["instruction"])
+        self.assertEqual(sorted(merged.handoff_release_keys),
+                         sorted(game_config.get("handoff_release_keys", [])))
 
     def test_existing_launch_script_and_module_entry_have_the_same_options(self):
         outputs = []

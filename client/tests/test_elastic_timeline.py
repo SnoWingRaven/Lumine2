@@ -131,7 +131,9 @@ class ElasticTimelineTests(unittest.TestCase):
         game = FakeGame({"LMB"}, {"LMB": 100.0}, holds=())
         pending = Future()
         timing = {"action_started_monotonic": time.perf_counter(), "action_target_duration_ms": 200}
-        with patch("lumine2_client.run.INPUT_HANDOFF_GRACE_SECONDS", 0.02):
+        # The tap guard is off by default now, so enable it explicitly here.
+        with (patch("lumine2_client.run.INPUT_HANDOFF_GRACE_SECONDS", 0.02),
+              patch("lumine2_client.run.TAP_HOLD_MS", 250.0)):
             _execute_batch(game, batch([["LMB"]] * 6), timing, set(), next_response=pending)
         self.assertIn("LMB", game.released)
 
